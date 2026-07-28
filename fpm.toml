@@ -1,0 +1,38 @@
+name = "iterlinalg_multiparallel"
+version = "0.1.0"
+license = "MIT"
+author = "Vyacheslav Kungurtsev"
+maintainer = "slavakung5@gmail.com"
+copyright = "Copyright 2026"
+
+[build]
+auto-executables = false
+auto-tests = false
+auto-examples = false
+
+[install]
+library = true
+
+[fortran]
+implicit-typing = false
+implicit-external = false
+source-form = "free"
+
+[preprocess]
+[preprocess.cpp]
+suffixes = ["f90", "F90"]
+
+[[executable]]
+name = "SolveILABasic"
+source-dir = "app"
+main = "main.f90"
+
+[[test]]
+name = "test_matrix_formats"
+source-dir = "test"
+main = "test_matrix_formats.f90"
+
+[[test]]
+name = "test_solver_methods"
+source-dir = "test"
+main = "test_solver_methods.f90"

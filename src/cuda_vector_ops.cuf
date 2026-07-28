@@ -1,0 +1,600 @@
+module cuda_vector_ops
+    use cudafor
+    use backend_vector_abstraction, only: BackendVector, wp, backend_cuda
+    implicit none
+    private
+
+    public :: cuda_available, cuda_device_count
+    public :: cuda_vec_dot, cuda_vec_norm2
+    public :: cuda_vec_axpy, cuda_vec_scale, cuda_vec_copy, cuda_vec_set
+    public :: cuda_vec_sub, cuda_vec_xpay, cuda_vec_div
+    public :: cuda_vec_norminf
+    public :: cuda_vec_add, cuda_vec_mul, cuda_vec_swap
+    public :: cuda_vec_linear_combination
+
+    integer, parameter :: default_threads = 256
+    integer, parameter :: max_dot_blocks  = 4096
+
+contains
+
+    logical function cuda_available() result(ok)
+        integer :: ndev, istat
+
+        ndev = 0
+        istat = cudaGetDeviceCount(ndev)
+        ok = (istat == cudaSuccess .and. ndev > 0)
+    end function cuda_available
+
+
+    integer function cuda_device_count() result(ndev)
+        integer :: istat
+
+        ndev = 0
+        istat = cudaGetDeviceCount(ndev)
+        if (istat /= cudaSuccess) ndev = 0
+    end function cuda_device_count
+
+
+    subroutine check_cuda(status, where)
+        integer, intent(in) :: status
+        character(*), intent(in) :: where
+
+        if (status /= cudaSuccess) then
+            write(*,'(a,1x,a,2a)') 'CUDA error in', trim(where), ': ', &
+                                   trim(cudaGetErrorString(status))
+            error stop 'cuda_vector_ops: CUDA runtime failure'
+        end if
+    end subroutine check_cuda
+
+
+    subroutine launch_check(where)
+        character(*), intent(in) :: where
+        integer :: istat
+
+        istat = cudaGetLastError()
+        call check_cuda(istat, trim(where)//' launch')
+
+        ! Keep synchronization here while the backend is being validated.
+        ! It may later be moved to explicit synchronization points so that
+        ! independent kernels can execute asynchronously.
+        istat = cudaDeviceSynchronize()
+        call check_cuda(istat, trim(where)//' synchronize')
+    end subroutine launch_check
+
+
+    pure integer function grid_size(n) result(blocks)
+        integer, intent(in) :: n
+
+        blocks = max(1, (n + default_threads - 1) / default_threads)
+    end function grid_size
+
+
+    subroutine require_same_size(x, y, where)
+        type(BackendVector), intent(in) :: x, y
+        character(*), intent(in) :: where
+
+        if (x%n /= y%n) error stop trim(where)//': size mismatch'
+    end subroutine require_same_size
+
+
+    subroutine require_three_same_size(x, y, z, where)
+        type(BackendVector), intent(in) :: x, y, z
+        character(*), intent(in) :: where
+
+        if (x%n /= y%n .or. x%n /= z%n) &
+            error stop trim(where)//': size mismatch'
+    end subroutine require_three_same_size
+
+
+    subroutine prepare_output(y, n)
+        type(BackendVector), intent(inout) :: y
+        integer, intent(in) :: n
+
+        if (.not. y%is_allocated() .or. y%n /= n) then
+            call y%allocate_vector(n, backend_cuda)
+        else
+            call y%set_preferred_backend(backend_cuda)
+#ifdef USE_CUDA
+            if (.not. y%device_values%is_allocated()) then
+                call y%device_values%allocate_device(n)
+            end if
+#endif
+        end if
+    end subroutine prepare_output
+
+
+    attributes(global) subroutine axpy_kernel(n, alpha, x, y)
+        integer, value :: n
+        real(wp), value :: alpha
+        real(wp), device :: x(*), y(*)
+        integer :: idx
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        if (idx <= n) y(idx) = y(idx) + alpha * x(idx)
+    end subroutine axpy_kernel
+
+
+    attributes(global) subroutine scale_kernel(n, alpha, x)
+        integer, value :: n
+        real(wp), value :: alpha
+        real(wp), device :: x(*)
+        integer :: idx
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        if (idx <= n) x(idx) = alpha * x(idx)
+    end subroutine scale_kernel
+
+
+    attributes(global) subroutine copy_kernel(n, src, dst)
+        integer, value :: n
+        real(wp), device :: src(*), dst(*)
+        integer :: idx
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        if (idx <= n) dst(idx) = src(idx)
+    end subroutine copy_kernel
+
+
+    attributes(global) subroutine set_kernel(n, y, value)
+        integer, value :: n
+        real(wp), value :: value
+        real(wp), device :: y(*)
+        integer :: idx
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        if (idx <= n) y(idx) = value
+    end subroutine set_kernel
+
+
+    attributes(global) subroutine sub_kernel(n, x, y, z)
+        integer, value :: n
+        real(wp), device :: x(*), y(*), z(*)
+        integer :: idx
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        if (idx <= n) z(idx) = x(idx) - y(idx)
+    end subroutine sub_kernel
+
+
+    attributes(global) subroutine xpay_kernel(n, x, beta, y)
+        integer, value :: n
+        real(wp), value :: beta
+        real(wp), device :: x(*), y(*)
+        integer :: idx
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        if (idx <= n) y(idx) = x(idx) + beta * y(idx)
+    end subroutine xpay_kernel
+
+
+    attributes(global) subroutine div_kernel(n, x, d, y)
+        integer, value :: n
+        real(wp), device :: x(*), d(*), y(*)
+        integer :: idx
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        if (idx <= n) y(idx) = x(idx) / d(idx)
+    end subroutine div_kernel
+
+
+    attributes(global) subroutine norminf_blocks_kernel(n, x, partial)
+        integer, value :: n
+        real(wp), device :: x(*), partial(*)
+        real(wp), shared :: block_max(default_threads)
+        integer :: idx, stride, tid, offset
+        real(wp) :: local_max
+
+        tid = threadidx%x
+        idx = (blockidx%x - 1) * blockdim%x + tid
+        stride = griddim%x * blockdim%x
+
+        local_max = 0.0_wp
+        do while (idx <= n)
+            local_max = max(local_max, abs(x(idx)))
+            idx = idx + stride
+        end do
+        block_max(tid) = local_max
+        call syncthreads()
+
+        offset = blockdim%x / 2
+        do while (offset > 0)
+            if (tid <= offset) then
+                block_max(tid) = max(block_max(tid), block_max(tid + offset))
+            end if
+            call syncthreads()
+            offset = offset / 2
+        end do
+
+        if (tid == 1) partial(blockidx%x) = block_max(1)
+    end subroutine norminf_blocks_kernel
+
+
+    attributes(global) subroutine add_kernel(n, x, y, z)
+        integer, value :: n
+        real(wp), device :: x(*), y(*), z(*)
+        integer :: idx
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        if (idx <= n) z(idx) = x(idx) + y(idx)
+    end subroutine add_kernel
+
+
+    attributes(global) subroutine mul_kernel(n, x, y, z)
+        integer, value :: n
+        real(wp), device :: x(*), y(*), z(*)
+        integer :: idx
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        if (idx <= n) z(idx) = x(idx) * y(idx)
+    end subroutine mul_kernel
+
+
+    attributes(global) subroutine swap_kernel(n, x, y)
+        integer, value :: n
+        real(wp), device :: x(*), y(*)
+        integer :: idx
+        real(wp) :: tmp
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        if (idx <= n) then
+            tmp = x(idx)
+            x(idx) = y(idx)
+            y(idx) = tmp
+        end if
+    end subroutine swap_kernel
+
+
+    attributes(global) subroutine linear_combination_kernel(n, alpha, x, beta, y, z)
+        integer, value :: n
+        real(wp), value :: alpha, beta
+        real(wp), device :: x(*), y(*), z(*)
+        integer :: idx
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        if (idx <= n) z(idx) = alpha * x(idx) + beta * y(idx)
+    end subroutine linear_combination_kernel
+
+
+    attributes(global) subroutine dot_kernel(n, x, y, result)
+        integer, value :: n
+        real(wp), device :: x(*), y(*), result(*)
+        integer :: idx, stride
+        real(wp) :: local_sum, atomic_old
+
+        idx = (blockidx%x - 1) * blockdim%x + threadidx%x
+        stride = griddim%x * blockdim%x
+
+        local_sum = 0.0_wp
+        do while (idx <= n)
+            local_sum = local_sum + x(idx) * y(idx)
+            idx = idx + stride
+        end do
+
+        atomic_old = atomicAdd(result(1), local_sum)
+    end subroutine dot_kernel
+
+
+    real(wp) function cuda_vec_dot(x, y) result(res)
+        type(BackendVector), intent(inout) :: x, y
+
+        real(wp), device, allocatable :: device_result(:)
+        real(wp) :: host_result(1)
+        integer :: blocks, istat
+
+        call require_same_size(x, y, 'cuda_vec_dot')
+        if (x%n == 0) then
+            res = 0.0_wp
+            return
+        end if
+
+        call x%ensure_device()
+        call y%ensure_device()
+
+        blocks = min(max_dot_blocks, grid_size(x%n))
+
+        allocate(device_result(1), stat=istat)
+        if (istat /= 0) error stop 'cuda_vec_dot: result allocation failed'
+        device_result = 0.0_wp
+
+        call dot_kernel<<<blocks, default_threads>>>(x%n, &
+            x%device_values%values, y%device_values%values, device_result)
+        call launch_check('dot_kernel')
+
+        host_result = device_result
+        res = host_result(1)
+        deallocate(device_result, stat=istat)
+        if (istat /= 0) error stop 'cuda_vec_dot: result deallocation failed'
+    end function cuda_vec_dot
+
+
+    real(wp) function cuda_vec_norm2(x) result(res)
+        type(BackendVector), intent(inout) :: x
+
+        res = sqrt(max(0.0_wp, cuda_vec_dot(x, x)))
+    end function cuda_vec_norm2
+
+
+    subroutine cuda_vec_axpy(alpha, x, y)
+        real(wp), intent(in) :: alpha
+        type(BackendVector), intent(inout) :: x, y
+
+        call require_same_size(x, y, 'cuda_vec_axpy')
+        if (x%n == 0) return
+
+        call x%ensure_device()
+        call y%ensure_device()
+
+        call axpy_kernel<<<grid_size(x%n), default_threads>>>(x%n, alpha, &
+            x%device_values%values, y%device_values%values)
+        call launch_check('axpy_kernel')
+        call y%mark_device_modified()
+    end subroutine cuda_vec_axpy
+
+
+    subroutine cuda_vec_scale(alpha, x)
+        real(wp), intent(in) :: alpha
+        type(BackendVector), intent(inout) :: x
+
+        if (x%n == 0) return
+        call x%ensure_device()
+
+        call scale_kernel<<<grid_size(x%n), default_threads>>>(x%n, alpha, &
+            x%device_values%values)
+        call launch_check('scale_kernel')
+        call x%mark_device_modified()
+    end subroutine cuda_vec_scale
+
+
+    subroutine cuda_vec_copy(src, dst)
+        type(BackendVector), intent(inout) :: src, dst
+
+        call prepare_output(dst, src%n)
+        if (src%n == 0) then
+            dst%device_valid = .true.
+            dst%host_valid = .false.
+            return
+        end if
+
+        call src%ensure_device()
+
+        call copy_kernel<<<grid_size(src%n), default_threads>>>(src%n, &
+            src%device_values%values, dst%device_values%values)
+        call launch_check('copy_kernel')
+        call dst%mark_device_modified()
+    end subroutine cuda_vec_copy
+
+
+    subroutine cuda_vec_set(dst, value)
+        type(BackendVector), intent(inout) :: dst
+        real(wp), intent(in) :: value
+
+        if (.not. dst%is_allocated()) then
+            error stop 'cuda_vec_set: destination is not allocated'
+        end if
+
+        call prepare_output(dst, dst%n)
+        if (dst%n > 0) then
+            call set_kernel<<<grid_size(dst%n), default_threads>>>(dst%n, &
+                dst%device_values%values, value)
+            call launch_check('set_kernel')
+        end if
+        call dst%mark_device_modified()
+    end subroutine cuda_vec_set
+
+
+    subroutine cuda_vec_sub(x, y, z)
+        type(BackendVector), intent(inout) :: x, y, z
+
+        call require_same_size(x, y, 'cuda_vec_sub')
+        call prepare_output(z, x%n)
+        call require_three_same_size(x, y, z, 'cuda_vec_sub')
+        if (x%n == 0) then
+            z%device_valid = .true.
+            z%host_valid = .false.
+            return
+        end if
+
+        call x%ensure_device()
+        call y%ensure_device()
+
+        call sub_kernel<<<grid_size(x%n), default_threads>>>(x%n, &
+            x%device_values%values, y%device_values%values, &
+            z%device_values%values)
+        call launch_check('sub_kernel')
+        call z%mark_device_modified()
+    end subroutine cuda_vec_sub
+
+
+    subroutine cuda_vec_xpay(x, beta, y)
+        type(BackendVector), intent(inout) :: x, y
+        real(wp), intent(in) :: beta
+
+        call require_same_size(x, y, 'cuda_vec_xpay')
+        if (x%n == 0) return
+
+        call x%ensure_device()
+        call y%ensure_device()
+
+        call xpay_kernel<<<grid_size(x%n), default_threads>>>(x%n, &
+            x%device_values%values, beta, y%device_values%values)
+        call launch_check('xpay_kernel')
+        call y%mark_device_modified()
+    end subroutine cuda_vec_xpay
+
+
+    subroutine cuda_vec_div(x, d, y)
+        type(BackendVector), intent(inout) :: x, d, y
+
+        call require_same_size(x, d, 'cuda_vec_div')
+        call prepare_output(y, x%n)
+        call require_three_same_size(x, d, y, 'cuda_vec_div')
+        if (x%n == 0) then
+            y%device_valid = .true.
+            y%host_valid = .false.
+            return
+        end if
+
+        call x%ensure_device()
+        call d%ensure_device()
+
+        call div_kernel<<<grid_size(x%n), default_threads>>>(x%n, &
+            x%device_values%values, d%device_values%values, &
+            y%device_values%values)
+        call launch_check('div_kernel')
+        call y%mark_device_modified()
+    end subroutine cuda_vec_div
+
+        real(wp) function cuda_vec_norminf(x) result(res)
+        type(BackendVector), intent(inout) :: x
+
+        real(wp), device, allocatable :: device_partial(:)
+        real(wp), allocatable :: host_partial(:)
+        integer :: blocks, istat
+
+        if (x%n == 0) then
+            res = 0.0_wp
+            return
+        end if
+
+        call x%ensure_device()
+
+        blocks = min(max_dot_blocks, grid_size(x%n))
+
+        allocate(device_partial(blocks), stat=istat)
+        if (istat /= 0) then
+            error stop 'cuda_vec_norminf: device allocation failed'
+        end if
+
+        allocate(host_partial(blocks), stat=istat)
+        if (istat /= 0) then
+            deallocate(device_partial)
+            error stop 'cuda_vec_norminf: host allocation failed'
+        end if
+
+        call norminf_blocks_kernel<<<blocks, default_threads>>>( &
+            x%n, x%device_values%values, device_partial)
+
+        call launch_check('norminf_blocks_kernel')
+
+        host_partial = device_partial
+        res = maxval(host_partial)
+
+        deallocate(host_partial, stat=istat)
+        if (istat /= 0) then
+            error stop 'cuda_vec_norminf: host deallocation failed'
+        end if
+
+        deallocate(device_partial, stat=istat)
+        if (istat /= 0) then
+            error stop 'cuda_vec_norminf: device deallocation failed'
+        end if
+    end function cuda_vec_norminf
+
+
+    subroutine cuda_vec_add(x, y, z)
+        type(BackendVector), intent(inout) :: x, y, z
+
+        call require_same_size(x, y, 'cuda_vec_add')
+        call prepare_output(z, x%n)
+        call require_three_same_size(x, y, z, 'cuda_vec_add')
+
+        if (x%n == 0) then
+            z%device_valid = .true.
+            z%host_valid = .false.
+            return
+        end if
+
+        call x%ensure_device()
+        call y%ensure_device()
+
+        call add_kernel<<<grid_size(x%n), default_threads>>>( &
+            x%n,                                      &
+            x%device_values%values,                   &
+            y%device_values%values,                   &
+            z%device_values%values)
+
+        call launch_check('add_kernel')
+        call z%mark_device_modified()
+    end subroutine cuda_vec_add
+
+
+    subroutine cuda_vec_mul(x, y, z)
+        type(BackendVector), intent(inout) :: x, y, z
+
+        call require_same_size(x, y, 'cuda_vec_mul')
+        call prepare_output(z, x%n)
+        call require_three_same_size(x, y, z, 'cuda_vec_mul')
+
+        if (x%n == 0) then
+            z%device_valid = .true.
+            z%host_valid = .false.
+            return
+        end if
+
+        call x%ensure_device()
+        call y%ensure_device()
+
+        call mul_kernel<<<grid_size(x%n), default_threads>>>( &
+            x%n,                                      &
+            x%device_values%values,                   &
+            y%device_values%values,                   &
+            z%device_values%values)
+
+        call launch_check('mul_kernel')
+        call z%mark_device_modified()
+    end subroutine cuda_vec_mul
+
+
+    subroutine cuda_vec_swap(x, y)
+        type(BackendVector), intent(inout) :: x, y
+
+        call require_same_size(x, y, 'cuda_vec_swap')
+
+        if (x%n == 0) return
+
+        call x%ensure_device()
+        call y%ensure_device()
+
+        call swap_kernel<<<grid_size(x%n), default_threads>>>( &
+            x%n, x%device_values%values, y%device_values%values)
+
+        call launch_check('swap_kernel')
+
+        call x%mark_device_modified()
+        call y%mark_device_modified()
+    end subroutine cuda_vec_swap
+
+
+    subroutine cuda_vec_linear_combination(alpha, x, beta, y, z)
+        real(wp), intent(in) :: alpha, beta
+        type(BackendVector), intent(inout) :: x, y, z
+
+        call require_same_size(x, y, 'cuda_vec_linear_combination')
+        call prepare_output(z, x%n)
+
+        call require_three_same_size( &
+            x, y, z, 'cuda_vec_linear_combination')
+
+        if (x%n == 0) then
+            z%device_valid = .true.
+            z%host_valid = .false.
+            return
+        end if
+
+        call x%ensure_device()
+        call y%ensure_device()
+
+        call linear_combination_kernel<<< &
+            grid_size(x%n), default_threads>>>( &
+            x%n,                                      &
+            alpha,                                    &
+            x%device_values%values,                   &
+            beta,                                     &
+            y%device_values%values,                   &
+            z%device_values%values)
+
+        call launch_check('linear_combination_kernel')
+        call z%mark_device_modified()
+    end subroutine cuda_vec_linear_combination
+
+end module cuda_vector_ops

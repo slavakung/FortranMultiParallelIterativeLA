@@ -1,0 +1,147 @@
+module backend_vector_cuda
+    use, intrinsic :: iso_fortran_env, only: real64
+    use cudafor
+    implicit none
+    private
+
+    integer, parameter :: wp = real64
+
+    type, public :: CudaVectorStorage
+        integer :: n = 0
+        logical :: allocated_on_device = .false.
+        real(wp), device, allocatable :: values(:)
+    contains
+        procedure :: allocate_device => cuda_storage_allocate
+        procedure :: release         => cuda_storage_release
+        procedure :: upload          => cuda_storage_upload
+        procedure :: download        => cuda_storage_download
+        procedure :: set_zero        => cuda_storage_set_zero
+        procedure :: is_allocated    => cuda_storage_is_allocated
+        final     :: cuda_storage_finalize
+    end type CudaVectorStorage
+
+    public :: cuda_storage_copy_device
+
+contains
+
+    subroutine check_cuda(status, where)
+        integer, intent(in) :: status
+        character(*), intent(in) :: where
+
+        if (status /= cudaSuccess) then
+            write(*,'(a,1x,a,2a)') 'CUDA error in', trim(where), ': ', &
+                                   trim(cudaGetErrorString(status))
+            error stop 'backend_vector_cuda: CUDA runtime failure'
+        end if
+    end subroutine check_cuda
+
+
+    logical function cuda_storage_is_allocated(this) result(ok)
+        class(CudaVectorStorage), intent(in) :: this
+
+        ok = this%allocated_on_device .and. allocated(this%values)
+    end function cuda_storage_is_allocated
+
+
+    subroutine cuda_storage_allocate(this, n)
+        class(CudaVectorStorage), intent(inout) :: this
+        integer, intent(in) :: n
+        integer :: istat
+
+        if (n < 0) error stop 'cuda_storage_allocate: negative size'
+
+        if (this%allocated_on_device) then
+            if (this%n == n .and. allocated(this%values)) return
+            call this%release()
+        end if
+
+        this%n = n
+        if (n == 0) then
+            this%allocated_on_device = .true.
+            return
+        end if
+
+        allocate(this%values(n), stat=istat)
+        if (istat /= 0) error stop 'cuda_storage_allocate: device allocation failed'
+
+        this%allocated_on_device = .true.
+    end subroutine cuda_storage_allocate
+
+
+    subroutine cuda_storage_release(this)
+        class(CudaVectorStorage), intent(inout) :: this
+        integer :: istat
+
+        if (allocated(this%values)) then
+            deallocate(this%values, stat=istat)
+            if (istat /= 0) error stop 'cuda_storage_release: device deallocation failed'
+        end if
+
+        this%n = 0
+        this%allocated_on_device = .false.
+    end subroutine cuda_storage_release
+
+
+    subroutine cuda_storage_upload(this, host_values)
+        class(CudaVectorStorage), intent(inout) :: this
+        real(wp), intent(in) :: host_values(:)
+
+        if (.not. this%allocated_on_device .or. this%n /= size(host_values)) then
+            call this%allocate_device(size(host_values))
+        end if
+
+        if (this%n > 0) this%values = host_values
+    end subroutine cuda_storage_upload
+
+
+    subroutine cuda_storage_download(this, host_values)
+        class(CudaVectorStorage), intent(in) :: this
+        real(wp), intent(out) :: host_values(:)
+
+        if (.not. this%allocated_on_device) then
+            error stop 'cuda_storage_download: device storage is not allocated'
+        end if
+        if (size(host_values) /= this%n) then
+            error stop 'cuda_storage_download: size mismatch'
+        end if
+
+        if (this%n > 0) host_values = this%values
+    end subroutine cuda_storage_download
+
+
+    subroutine cuda_storage_set_zero(this)
+        class(CudaVectorStorage), intent(inout) :: this
+
+        if (.not. this%allocated_on_device) then
+            error stop 'cuda_storage_set_zero: device storage is not allocated'
+        end if
+
+        if (this%n > 0) this%values = 0.0_wp
+    end subroutine cuda_storage_set_zero
+
+
+    subroutine cuda_storage_copy_device(src, dst)
+        type(CudaVectorStorage), intent(in) :: src
+        type(CudaVectorStorage), intent(inout) :: dst
+
+        if (.not. src%allocated_on_device) then
+            error stop 'cuda_storage_copy_device: source is not allocated'
+        end if
+
+        if (.not. dst%allocated_on_device .or. dst%n /= src%n) then
+            call dst%allocate_device(src%n)
+        end if
+
+        if (src%n > 0) dst%values = src%values
+    end subroutine cuda_storage_copy_device
+
+
+    subroutine cuda_storage_finalize(this)
+        type(CudaVectorStorage), intent(inout) :: this
+
+        if (allocated(this%values)) deallocate(this%values)
+        this%n = 0
+        this%allocated_on_device = .false.
+    end subroutine cuda_storage_finalize
+
+end module backend_vector_cuda

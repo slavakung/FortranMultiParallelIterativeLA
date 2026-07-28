@@ -1,0 +1,697 @@
+module cuda_sparse_ops
+    use cudafor
+    use, intrinsic :: iso_fortran_env, only: real64
+    use backend_vector_abstraction, only: BackendVector, backend_cuda
+    implicit none
+    private
+
+    public :: CudaCSR, CudaCSC, CudaCOO, CudaDense
+    public :: cuda_upload_csr, cuda_upload_csc, cuda_upload_coo, cuda_upload_dense
+    public :: cuda_free_csr, cuda_free_csc, cuda_free_coo, cuda_free_dense
+    public :: cuda_csr_matvec, cuda_csr_t_matvec
+    public :: cuda_csc_matvec, cuda_csc_t_matvec
+    public :: cuda_coo_matvec, cuda_coo_t_matvec
+    public :: cuda_dense_matvec, cuda_dense_t_matvec
+    public :: cuda_available, cuda_device_count
+
+    integer, parameter :: wp = real64
+    integer, parameter :: default_threads = 256
+
+    type :: CudaCSR
+        integer :: nrows = 0
+        integer :: ncols = 0
+        integer :: nnz   = 0
+        logical :: allocated_on_device = .false.
+        integer, device, allocatable :: rowptr(:)
+        integer, device, allocatable :: colind(:)
+        real(wp), device, allocatable :: values(:)
+    end type CudaCSR
+
+    type :: CudaCSC
+        integer :: nrows = 0
+        integer :: ncols = 0
+        integer :: nnz   = 0
+        logical :: allocated_on_device = .false.
+        integer, device, allocatable :: colptr(:)
+        integer, device, allocatable :: rowind(:)
+        real(wp), device, allocatable :: values(:)
+    end type CudaCSC
+
+    type :: CudaCOO
+        integer :: nrows = 0
+        integer :: ncols = 0
+        integer :: nnz   = 0
+        logical :: allocated_on_device = .false.
+        integer, device, allocatable :: rowind(:)
+        integer, device, allocatable :: colind(:)
+        real(wp), device, allocatable :: values(:)
+    end type CudaCOO
+
+    type :: CudaDense
+        integer :: nrows = 0
+        integer :: ncols = 0
+        logical :: allocated_on_device = .false.
+        real(wp), device, allocatable :: values(:,:)
+    end type CudaDense
+
+contains
+
+    logical function cuda_available() result(ok)
+        integer :: ndev, istat
+
+        ndev = 0
+        istat = cudaGetDeviceCount(ndev)
+        ok = (istat == cudaSuccess .and. ndev > 0)
+    end function cuda_available
+
+
+    integer function cuda_device_count() result(ndev)
+        integer :: istat
+
+        ndev = 0
+        istat = cudaGetDeviceCount(ndev)
+        if (istat /= cudaSuccess) ndev = 0
+    end function cuda_device_count
+
+
+    subroutine check_cuda(status, where)
+        integer, intent(in) :: status
+        character(*), intent(in) :: where
+
+        if (status /= cudaSuccess) then
+            write(*,'(a,1x,a,2a)') 'CUDA error in', trim(where), ': ', &
+                                   trim(cudaGetErrorString(status))
+            error stop 'cuda_sparse_ops: CUDA runtime failure'
+        end if
+    end subroutine check_cuda
+
+
+    subroutine launch_check(name)
+        character(*), intent(in) :: name
+        integer :: istat
+
+        istat = cudaGetLastError()
+        call check_cuda(istat, trim(name)//' launch')
+
+        ! Deliberately synchronous during correctness validation.
+        ! Later this can become asynchronous, with synchronization only at
+        ! host transfers, reductions, or explicit solver barriers.
+        istat = cudaDeviceSynchronize()
+        call check_cuda(istat, trim(name)//' synchronize')
+    end subroutine launch_check
+
+
+    integer pure function grid_size(n) result(blocks)
+        integer, intent(in) :: n
+
+        blocks = max(1, (n + default_threads - 1) / default_threads)
+    end function grid_size
+
+
+    subroutine prepare_output(y, n, zero_device)
+        type(BackendVector), intent(inout) :: y
+        integer, intent(in) :: n
+        logical, intent(in) :: zero_device
+
+        if (n < 0) error stop 'prepare_output: negative vector size'
+
+        if (.not. y%is_allocated() .or. y%n /= n) then
+            call y%allocate_vector(n, backend_cuda)
+        else
+            call y%set_preferred_backend(backend_cuda)
+        end if
+
+        if (.not. y%device_values%is_allocated() .or. &
+            y%device_values%n /= n) then
+            call y%device_values%allocate_device(n)
+        end if
+
+        if (zero_device .and. n > 0) then
+            call y%device_values%set_zero()
+        end if
+
+        y%host_valid = .false.
+        y%device_valid = zero_device .or. n == 0
+    end subroutine prepare_output
+
+
+    subroutine require_input_size(x, n, where)
+        type(BackendVector), intent(in) :: x
+        integer, intent(in) :: n
+        character(*), intent(in) :: where
+
+        if (.not. x%is_allocated()) then
+            error stop trim(where)//': input vector is not allocated'
+        end if
+        if (x%n /= n) then
+            error stop trim(where)//': input vector size mismatch'
+        end if
+    end subroutine require_input_size
+
+
+    attributes(global) subroutine csr_kernel(nrows, rowptr, colind, values, x, y)
+        integer, value :: nrows
+        integer, device :: rowptr(*), colind(*)
+        real(wp), device :: values(*), x(*), y(*)
+
+        integer :: row, k
+        real(wp) :: s
+
+        row = (blockidx%x - 1) * blockdim%x + threadidx%x
+
+        if (row <= nrows) then
+            s = 0.0_wp
+            do k = rowptr(row), rowptr(row + 1) - 1
+                s = s + values(k) * x(colind(k))
+            end do
+            y(row) = s
+        end if
+    end subroutine csr_kernel
+
+
+    attributes(global) subroutine csr_t_kernel(nrows, rowptr, colind, values, x, y)
+        integer, value :: nrows
+        integer, device :: rowptr(*), colind(*)
+        real(wp), device :: values(*), x(*), y(*)
+
+        integer :: row, k
+        real(wp) :: contribution, atomic_old
+
+        row = (blockidx%x - 1) * blockdim%x + threadidx%x
+
+        if (row <= nrows) then
+            do k = rowptr(row), rowptr(row + 1) - 1
+                contribution = values(k) * x(row)
+                atomic_old = atomicAdd(y(colind(k)), contribution)
+            end do
+        end if
+    end subroutine csr_t_kernel
+
+
+    attributes(global) subroutine csc_kernel(ncols, colptr, rowind, values, x, y)
+        integer, value :: ncols
+        integer, device :: colptr(*), rowind(*)
+        real(wp), device :: values(*), x(*), y(*)
+
+        integer :: col, k
+        real(wp) :: contribution, atomic_old
+
+        col = (blockidx%x - 1) * blockdim%x + threadidx%x
+
+        if (col <= ncols) then
+            do k = colptr(col), colptr(col + 1) - 1
+                contribution = values(k) * x(col)
+                atomic_old = atomicAdd(y(rowind(k)), contribution)
+            end do
+        end if
+    end subroutine csc_kernel
+
+
+    attributes(global) subroutine csc_t_kernel(ncols, colptr, rowind, values, x, y)
+        integer, value :: ncols
+        integer, device :: colptr(*), rowind(*)
+        real(wp), device :: values(*), x(*), y(*)
+
+        integer :: col, k
+        real(wp) :: s
+
+        col = (blockidx%x - 1) * blockdim%x + threadidx%x
+
+        if (col <= ncols) then
+            s = 0.0_wp
+            do k = colptr(col), colptr(col + 1) - 1
+                s = s + values(k) * x(rowind(k))
+            end do
+            y(col) = s
+        end if
+    end subroutine csc_t_kernel
+
+
+    attributes(global) subroutine coo_kernel(nnz, rowind, colind, values, x, y)
+        integer, value :: nnz
+        integer, device :: rowind(*), colind(*)
+        real(wp), device :: values(*), x(*), y(*)
+
+        integer :: k
+        real(wp) :: contribution, atomic_old
+
+        k = (blockidx%x - 1) * blockdim%x + threadidx%x
+
+        if (k <= nnz) then
+            contribution = values(k) * x(colind(k))
+            atomic_old = atomicAdd(y(rowind(k)), contribution)
+        end if
+    end subroutine coo_kernel
+
+
+    attributes(global) subroutine coo_t_kernel(nnz, rowind, colind, values, x, y)
+        integer, value :: nnz
+        integer, device :: rowind(*), colind(*)
+        real(wp), device :: values(*), x(*), y(*)
+
+        integer :: k
+        real(wp) :: contribution, atomic_old
+
+        k = (blockidx%x - 1) * blockdim%x + threadidx%x
+
+        if (k <= nnz) then
+            contribution = values(k) * x(rowind(k))
+            atomic_old = atomicAdd(y(colind(k)), contribution)
+        end if
+    end subroutine coo_t_kernel
+
+
+    attributes(global) subroutine dense_kernel(m, n, a, x, y)
+        integer, value :: m, n
+        real(wp), device :: a(m,n), x(*), y(*)
+
+        integer :: i, j
+        real(wp) :: s
+
+        i = (blockidx%x - 1) * blockdim%x + threadidx%x
+
+        if (i <= m) then
+            s = 0.0_wp
+            do j = 1, n
+                s = s + a(i,j) * x(j)
+            end do
+            y(i) = s
+        end if
+    end subroutine dense_kernel
+
+
+    attributes(global) subroutine dense_t_kernel(m, n, a, x, y)
+        integer, value :: m, n
+        real(wp), device :: a(m,n), x(*), y(*)
+
+        integer :: i, j
+        real(wp) :: s
+
+        j = (blockidx%x - 1) * blockdim%x + threadidx%x
+
+        if (j <= n) then
+            s = 0.0_wp
+            do i = 1, m
+                s = s + a(i,j) * x(i)
+            end do
+            y(j) = s
+        end if
+    end subroutine dense_t_kernel
+
+
+    subroutine cuda_upload_csr(nrows, ncols, rowptr, colind, values, a)
+        integer, intent(in) :: nrows, ncols
+        integer, intent(in) :: rowptr(:), colind(:)
+        real(wp), intent(in) :: values(:)
+        type(CudaCSR), intent(inout) :: a
+
+        if (nrows < 0 .or. ncols < 0) then
+            error stop 'cuda_upload_csr: negative matrix dimension'
+        end if
+        if (size(rowptr) /= nrows + 1) then
+            error stop 'cuda_upload_csr: rowptr size mismatch'
+        end if
+        if (size(colind) /= size(values)) then
+            error stop 'cuda_upload_csr: index/value size mismatch'
+        end if
+
+        call cuda_free_csr(a)
+
+        a%nrows = nrows
+        a%ncols = ncols
+        a%nnz = size(values)
+
+        allocate(a%rowptr(size(rowptr)))
+        allocate(a%colind(a%nnz))
+        allocate(a%values(a%nnz))
+
+        if (size(rowptr) > 0) a%rowptr = rowptr
+        if (a%nnz > 0) then
+            a%colind = colind
+            a%values = values
+        end if
+
+        a%allocated_on_device = .true.
+    end subroutine cuda_upload_csr
+
+
+    subroutine cuda_upload_csc(nrows, ncols, colptr, rowind, values, a)
+        integer, intent(in) :: nrows, ncols
+        integer, intent(in) :: colptr(:), rowind(:)
+        real(wp), intent(in) :: values(:)
+        type(CudaCSC), intent(inout) :: a
+
+        if (nrows < 0 .or. ncols < 0) then
+            error stop 'cuda_upload_csc: negative matrix dimension'
+        end if
+        if (size(colptr) /= ncols + 1) then
+            error stop 'cuda_upload_csc: colptr size mismatch'
+        end if
+        if (size(rowind) /= size(values)) then
+            error stop 'cuda_upload_csc: index/value size mismatch'
+        end if
+
+        call cuda_free_csc(a)
+
+        a%nrows = nrows
+        a%ncols = ncols
+        a%nnz = size(values)
+
+        allocate(a%colptr(size(colptr)))
+        allocate(a%rowind(a%nnz))
+        allocate(a%values(a%nnz))
+
+        if (size(colptr) > 0) a%colptr = colptr
+        if (a%nnz > 0) then
+            a%rowind = rowind
+            a%values = values
+        end if
+
+        a%allocated_on_device = .true.
+    end subroutine cuda_upload_csc
+
+
+    subroutine cuda_upload_coo(nrows, ncols, rowind, colind, values, a)
+        integer, intent(in) :: nrows, ncols
+        integer, intent(in) :: rowind(:), colind(:)
+        real(wp), intent(in) :: values(:)
+        type(CudaCOO), intent(inout) :: a
+
+        if (nrows < 0 .or. ncols < 0) then
+            error stop 'cuda_upload_coo: negative matrix dimension'
+        end if
+        if (size(rowind) /= size(values) .or. size(colind) /= size(values)) then
+            error stop 'cuda_upload_coo: index/value size mismatch'
+        end if
+
+        call cuda_free_coo(a)
+
+        a%nrows = nrows
+        a%ncols = ncols
+        a%nnz = size(values)
+
+        allocate(a%rowind(a%nnz))
+        allocate(a%colind(a%nnz))
+        allocate(a%values(a%nnz))
+
+        if (a%nnz > 0) then
+            a%rowind = rowind
+            a%colind = colind
+            a%values = values
+        end if
+
+        a%allocated_on_device = .true.
+    end subroutine cuda_upload_coo
+
+
+    subroutine cuda_upload_dense(values, a)
+        real(wp), intent(in) :: values(:,:)
+        type(CudaDense), intent(inout) :: a
+
+        call cuda_free_dense(a)
+
+        a%nrows = size(values, 1)
+        a%ncols = size(values, 2)
+
+        allocate(a%values(a%nrows, a%ncols))
+        if (a%nrows > 0 .and. a%ncols > 0) a%values = values
+
+        a%allocated_on_device = .true.
+    end subroutine cuda_upload_dense
+
+
+    subroutine cuda_free_csr(a)
+        type(CudaCSR), intent(inout) :: a
+
+        if (allocated(a%rowptr)) deallocate(a%rowptr)
+        if (allocated(a%colind)) deallocate(a%colind)
+        if (allocated(a%values)) deallocate(a%values)
+
+        a%nrows = 0
+        a%ncols = 0
+        a%nnz = 0
+        a%allocated_on_device = .false.
+    end subroutine cuda_free_csr
+
+
+    subroutine cuda_free_csc(a)
+        type(CudaCSC), intent(inout) :: a
+
+        if (allocated(a%colptr)) deallocate(a%colptr)
+        if (allocated(a%rowind)) deallocate(a%rowind)
+        if (allocated(a%values)) deallocate(a%values)
+
+        a%nrows = 0
+        a%ncols = 0
+        a%nnz = 0
+        a%allocated_on_device = .false.
+    end subroutine cuda_free_csc
+
+
+    subroutine cuda_free_coo(a)
+        type(CudaCOO), intent(inout) :: a
+
+        if (allocated(a%rowind)) deallocate(a%rowind)
+        if (allocated(a%colind)) deallocate(a%colind)
+        if (allocated(a%values)) deallocate(a%values)
+
+        a%nrows = 0
+        a%ncols = 0
+        a%nnz = 0
+        a%allocated_on_device = .false.
+    end subroutine cuda_free_coo
+
+
+    subroutine cuda_free_dense(a)
+        type(CudaDense), intent(inout) :: a
+
+        if (allocated(a%values)) deallocate(a%values)
+
+        a%nrows = 0
+        a%ncols = 0
+        a%allocated_on_device = .false.
+    end subroutine cuda_free_dense
+
+
+    subroutine cuda_csr_matvec(a, x, y)
+        type(CudaCSR), intent(in) :: a
+        type(BackendVector), intent(inout) :: x, y
+
+        if (.not. a%allocated_on_device) then
+            error stop 'cuda_csr_matvec: matrix is not uploaded'
+        end if
+
+        call require_input_size(x, a%ncols, 'cuda_csr_matvec')
+        call prepare_output(y, a%nrows, .false.)
+
+        if (a%nrows == 0) then
+            call y%mark_device_modified()
+            return
+        end if
+
+        call x%ensure_device()
+
+        call csr_kernel<<<grid_size(a%nrows), default_threads>>>( &
+            a%nrows, a%rowptr, a%colind, a%values, &
+            x%device_values%values, y%device_values%values)
+
+        call launch_check('csr_kernel')
+        call y%mark_device_modified()
+    end subroutine cuda_csr_matvec
+
+
+    subroutine cuda_csr_t_matvec(a, x, y)
+        type(CudaCSR), intent(in) :: a
+        type(BackendVector), intent(inout) :: x, y
+
+        if (.not. a%allocated_on_device) then
+            error stop 'cuda_csr_t_matvec: matrix is not uploaded'
+        end if
+
+        call require_input_size(x, a%nrows, 'cuda_csr_t_matvec')
+        call prepare_output(y, a%ncols, .true.)
+
+        if (a%ncols == 0) then
+            call y%mark_device_modified()
+            return
+        end if
+
+        call x%ensure_device()
+
+        call csr_t_kernel<<<grid_size(a%nrows), default_threads>>>( &
+            a%nrows, a%rowptr, a%colind, a%values, &
+            x%device_values%values, y%device_values%values)
+
+        call launch_check('csr_t_kernel')
+        call y%mark_device_modified()
+    end subroutine cuda_csr_t_matvec
+
+
+    subroutine cuda_csc_matvec(a, x, y)
+        type(CudaCSC), intent(in) :: a
+        type(BackendVector), intent(inout) :: x, y
+
+        if (.not. a%allocated_on_device) then
+            error stop 'cuda_csc_matvec: matrix is not uploaded'
+        end if
+
+        call require_input_size(x, a%ncols, 'cuda_csc_matvec')
+        call prepare_output(y, a%nrows, .true.)
+
+        if (a%nrows == 0) then
+            call y%mark_device_modified()
+            return
+        end if
+
+        call x%ensure_device()
+
+        call csc_kernel<<<grid_size(a%ncols), default_threads>>>( &
+            a%ncols, a%colptr, a%rowind, a%values, &
+            x%device_values%values, y%device_values%values)
+
+        call launch_check('csc_kernel')
+        call y%mark_device_modified()
+    end subroutine cuda_csc_matvec
+
+
+    subroutine cuda_csc_t_matvec(a, x, y)
+        type(CudaCSC), intent(in) :: a
+        type(BackendVector), intent(inout) :: x, y
+
+        if (.not. a%allocated_on_device) then
+            error stop 'cuda_csc_t_matvec: matrix is not uploaded'
+        end if
+
+        call require_input_size(x, a%nrows, 'cuda_csc_t_matvec')
+        call prepare_output(y, a%ncols, .false.)
+
+        if (a%ncols == 0) then
+            call y%mark_device_modified()
+            return
+        end if
+
+        call x%ensure_device()
+
+        call csc_t_kernel<<<grid_size(a%ncols), default_threads>>>( &
+            a%ncols, a%colptr, a%rowind, a%values, &
+            x%device_values%values, y%device_values%values)
+
+        call launch_check('csc_t_kernel')
+        call y%mark_device_modified()
+    end subroutine cuda_csc_t_matvec
+
+
+    subroutine cuda_coo_matvec(a, x, y)
+        type(CudaCOO), intent(in) :: a
+        type(BackendVector), intent(inout) :: x, y
+
+        if (.not. a%allocated_on_device) then
+            error stop 'cuda_coo_matvec: matrix is not uploaded'
+        end if
+
+        call require_input_size(x, a%ncols, 'cuda_coo_matvec')
+        call prepare_output(y, a%nrows, .true.)
+
+        if (a%nrows == 0) then
+            call y%mark_device_modified()
+            return
+        end if
+
+        call x%ensure_device()
+
+        if (a%nnz > 0) then
+            call coo_kernel<<<grid_size(a%nnz), default_threads>>>( &
+                a%nnz, a%rowind, a%colind, a%values, &
+                x%device_values%values, y%device_values%values)
+
+            call launch_check('coo_kernel')
+        end if
+
+        call y%mark_device_modified()
+    end subroutine cuda_coo_matvec
+
+
+    subroutine cuda_coo_t_matvec(a, x, y)
+        type(CudaCOO), intent(in) :: a
+        type(BackendVector), intent(inout) :: x, y
+
+        if (.not. a%allocated_on_device) then
+            error stop 'cuda_coo_t_matvec: matrix is not uploaded'
+        end if
+
+        call require_input_size(x, a%nrows, 'cuda_coo_t_matvec')
+        call prepare_output(y, a%ncols, .true.)
+
+        if (a%ncols == 0) then
+            call y%mark_device_modified()
+            return
+        end if
+
+        call x%ensure_device()
+
+        if (a%nnz > 0) then
+            call coo_t_kernel<<<grid_size(a%nnz), default_threads>>>( &
+                a%nnz, a%rowind, a%colind, a%values, &
+                x%device_values%values, y%device_values%values)
+
+            call launch_check('coo_t_kernel')
+        end if
+
+        call y%mark_device_modified()
+    end subroutine cuda_coo_t_matvec
+
+
+    subroutine cuda_dense_matvec(a, x, y)
+        type(CudaDense), intent(in) :: a
+        type(BackendVector), intent(inout) :: x, y
+
+        if (.not. a%allocated_on_device) then
+            error stop 'cuda_dense_matvec: matrix is not uploaded'
+        end if
+
+        call require_input_size(x, a%ncols, 'cuda_dense_matvec')
+        call prepare_output(y, a%nrows, .false.)
+
+        if (a%nrows == 0) then
+            call y%mark_device_modified()
+            return
+        end if
+
+        call x%ensure_device()
+
+        call dense_kernel<<<grid_size(a%nrows), default_threads>>>( &
+            a%nrows, a%ncols, a%values, &
+            x%device_values%values, y%device_values%values)
+
+        call launch_check('dense_kernel')
+        call y%mark_device_modified()
+    end subroutine cuda_dense_matvec
+
+
+    subroutine cuda_dense_t_matvec(a, x, y)
+        type(CudaDense), intent(in) :: a
+        type(BackendVector), intent(inout) :: x, y
+
+        if (.not. a%allocated_on_device) then
+            error stop 'cuda_dense_t_matvec: matrix is not uploaded'
+        end if
+
+        call require_input_size(x, a%nrows, 'cuda_dense_t_matvec')
+        call prepare_output(y, a%ncols, .false.)
+
+        if (a%ncols == 0) then
+            call y%mark_device_modified()
+            return
+        end if
+
+        call x%ensure_device()
+
+        call dense_t_kernel<<<grid_size(a%ncols), default_threads>>>( &
+            a%nrows, a%ncols, a%values, &
+            x%device_values%values, y%device_values%values)
+
+        call launch_check('dense_t_kernel')
+        call y%mark_device_modified()
+    end subroutine cuda_dense_t_matvec
+
+end module cuda_sparse_ops

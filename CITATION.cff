@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this research software, please cite the repository release."
+title: "iterlinalg_multiparallel"
+type: software
+authors:
+  - family-names: Kungurtsev
+    given-names: Vyacheslav
+license: MIT
+version: 0.1.0
+date-released: 2026-07-28
